@@ -95,7 +95,7 @@ _merge_cleanup() {
     git stash pop >/dev/null 2>&1 \
       || printf '[merge-pbi] WARN: could not auto-restore stashed working-tree drift; recover manually with: git stash pop\n' >&2
   fi
-  rmdir "$MERGE_LOCK_DIR" 2>/dev/null || true
+  _release_lock "$MERGE_LOCK_DIR"
   # Normalize to the documented 0/1/2/3 exit contract. Explicit `die` calls
   # already emit 1/2/3 (passed through untouched); only a fail-based guard exit
   # (64/67) or an unexpected `set -e` trip reaches the default arm. Once the

@@ -34,7 +34,7 @@ atomic_write() {
 
   _acquire_lock "$lock_dir"
   # shellcheck disable=SC2064
-  trap "rmdir '$lock_dir' 2>/dev/null || true; rm -f '$tmp' 2>/dev/null || true" RETURN
+  trap "_release_lock '$lock_dir'; rm -f '$tmp' 2>/dev/null || true" RETURN
 
   # Detect whether the file already has updated_at; if so, set it to now after applying expr.
   local touch_expr=""
@@ -44,7 +44,7 @@ atomic_write() {
 
   if ! jq --arg now "$now" "$expr$touch_expr" "$path" > "$tmp"; then
     rm -f "$tmp"
-    rmdir "$lock_dir" 2>/dev/null || true
+    _release_lock "$lock_dir"
     trap - RETURN
     fail E_INVALID_ARG "jq expression failed: $expr"
   fi
@@ -52,13 +52,13 @@ atomic_write() {
   local err
   if ! err="$(_validate_against_schema "$tmp" "$schema" 2>&1)"; then
     rm -f "$tmp"
-    rmdir "$lock_dir" 2>/dev/null || true
+    _release_lock "$lock_dir"
     trap - RETURN
     fail E_SCHEMA "result violates $(basename "$schema"): $err"
   fi
 
   mv "$tmp" "$path"
-  rmdir "$lock_dir" 2>/dev/null || true
+  _release_lock "$lock_dir"
   trap - RETURN
 }
 
@@ -149,13 +149,39 @@ _make_tmp_path() {
   fi
 }
 
+# _try_lock <lock_dir>
+# One acquisition attempt; 0 only for the single winner. `mkdir` alone is not
+# a safe test-and-set everywhere: uutils coreutils < 0.11 (the default mkdir
+# on Ubuntu 25.10 / 26.04) reports success to the loser of a creation race,
+# which let two writers hold the lock and silently dropped one update. So
+# `mkdir` only nominates candidates and the shell's own O_EXCL create
+# (noclobber) of owner.pid picks the winner — no external binary involved.
+# owner.pid is also what cleanup-artifacts.sh reads to reap a dead holder's
+# lock (docs/artifact-policy.md). A pre-existing dir without owner.pid still
+# counts as held: mkdir fails on it.
+# MIRRORED in hooks/lib/validate.sh (_json_try_lock / _json_release_lock) and
+# skills/pbi-pipeline/references/catalog-contention.md. KEEP IN SYNC.
+_try_lock() {
+  mkdir "$1" 2>/dev/null || return 1
+  ( set -o noclobber; printf '%s\n' "$$" > "$1/owner.pid" ) 2>/dev/null
+}
+
+# _release_lock <lock_dir>
+# Drop a lock taken by _try_lock / _acquire_lock. Never fails. If a racing
+# candidate re-creates owner.pid between the two steps, rmdir fails on the
+# non-empty dir and that candidate simply holds the lock.
+_release_lock() {
+  rm -f "$1/owner.pid" 2>/dev/null || true
+  rmdir "$1" 2>/dev/null || true
+}
+
 _acquire_lock() {
   local lock_dir="$1"
   local max_iters
   # POSIX awk for fractional poll
   max_iters="$(awk -v t="$LOCK_TIMEOUT_SEC" -v p="$LOCK_POLL_SEC" 'BEGIN{print int(t/p)+1}')"
   local i=0
-  while ! mkdir "$lock_dir" 2>/dev/null; do
+  while ! _try_lock "$lock_dir"; do
     i=$((i + 1))
     if [ "$i" -ge "$max_iters" ]; then
       fail E_LOCK_TIMEOUT "$lock_dir held > ${LOCK_TIMEOUT_SEC}s"
