@@ -1,8 +1,9 @@
 #!/usr/bin/env bats
 # The documented launch command is `sh …/scrum-start.sh`. On Linux /bin/sh is
-# dash, which rejects `set -o pipefail` and bash arrays, so every bash-only
-# entry point must re-exec itself under bash before its first bashism, and
-# internal call sites must not launch bash-only scripts through `sh`.
+# dash, which rejects bash arrays (and, before it learned the option,
+# `set -o pipefail`), so every bash-only entry point must re-exec itself under
+# bash before its first bashism, and internal call sites must not launch
+# bash-only scripts through `sh`.
 # Found on the first ubuntu CI run of the integration suites (2026-09-06).
 
 setup() {
@@ -40,11 +41,14 @@ first_line_matching() {
   cat > "$BATS_TEST_TMPDIR/unguarded.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+entrypoints=(scrum-start.sh)
 echo reached
 SH
+  # The array is the bashism every dash rejects. `set -o pipefail` no longer
+  # is: the dash on ubuntu-26.04 accepts it, so asserting on a pipefail error
+  # made this test pass or fail with the runner image.
   run dash "$BATS_TEST_TMPDIR/unguarded.sh" < /dev/null
   [ "$status" -ne 0 ]
-  [[ "$output" == *"pipefail"* ]]
   [[ "$output" != *"reached"* ]]
 }
 

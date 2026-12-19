@@ -25,14 +25,18 @@ Before writing to a catalog spec, acquire a per-spec directory lock.
 The pbi-designer agent does this; the conductor enforces by inspecting
 designer's reported actions.
 
-`mkdir` is atomic on POSIX filesystems and needs no `flock` — this
-mirrors the framework's portable lock idiom (`scripts/scrum/lib/atomic.sh`
-`_acquire_lock`, and merge-pbi's `merge.lock.d`). All locks share the
+A `mkdir` nominates candidates and an exclusive (noclobber) create of
+`owner.pid` inside the directory picks the single winner — `mkdir`
+alone is not enough, because the one shipped by Ubuntu 25.10 / 26.04
+(uutils coreutils < 0.11) can report success to the loser of a race.
+It needs no `flock` and mirrors the framework's portable lock idiom
+(`scripts/scrum/lib/atomic.sh` `_try_lock` / `_release_lock`, and
+merge-pbi's `merge.lock.d`). All locks share the
 single root `.scrum/locks/`; name families cannot collide (wrapper
 locks end `.json.lock.d`, the merge lock is `merge.lock.d`, catalog
 locks are `catalog-*.lock.d`). `flock` and the Bash-4.1 `exec {FD}>`
-redirect are unavailable on stock macOS, so this protocol uses `mkdir`
-and runs on Bash 3.2:
+redirect are unavailable on stock macOS, so this protocol runs on
+Bash 3.2:
 
 ```bash
 _catalog_lock_dir() {
@@ -44,7 +48,8 @@ acquire_catalog_lock() {
   local lock_dir; lock_dir="$(_catalog_lock_dir "$1")"
   mkdir -p .scrum/locks
   local deadline=$(( $(date +%s) + 60 ))   # 60s timeout
-  while ! mkdir "$lock_dir" 2>/dev/null; do
+  while ! { mkdir "$lock_dir" 2>/dev/null \
+      && ( set -o noclobber; echo "$$" > "$lock_dir/owner.pid" ) 2>/dev/null; }; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
       return 124  # timeout
     fi
@@ -53,7 +58,9 @@ acquire_catalog_lock() {
   return 0
 }
 release_catalog_lock() {
-  rmdir "$(_catalog_lock_dir "$1")" 2>/dev/null || true
+  local lock_dir; lock_dir="$(_catalog_lock_dir "$1")"
+  rm -f "$lock_dir/owner.pid"
+  rmdir "$lock_dir" 2>/dev/null || true
 }
 ```
 
@@ -113,7 +120,7 @@ If a Developer dies mid-write, its
 `.scrum/locks/catalog-<spec_id>.lock.d` directory survives and blocks
 the next writer until the 60s timeout, which escalates as
 `catalog_lock_timeout`. On that escalation the SM force-releases by
-`rmdir`-ing the stale lock dir (see
+removing the stale lock dir and its `owner.pid` (`rm -rf`; see
 `../../pbi-escalation-handler/SKILL.md` § Response Matrix
 `catalog_lock_timeout` row) and retries. The SM may also sweep
 `.scrum/locks/` for orphaned `catalog-*.lock.d` directories

@@ -58,3 +58,62 @@ teardown() {
   [[ "$output" == *"E_INVALID_ARG"* ]]
   [[ "$output" == *"missing pbi-id"* ]]
 }
+
+# --- lock primitive: mkdir nominates, owner.pid decides ---------------------
+# uutils coreutils < 0.11 (default mkdir on Ubuntu 25.10 / 26.04) exits 0 for
+# the loser of a `mkdir <dir>` race, so a bare-mkdir lock admitted two writers
+# and dropped an update (first seen as a flaky concurrency test on the
+# ubuntu-26.04 runner). The shim below makes that outcome deterministic: it
+# reports success whenever the directory already exists.
+
+_use_lying_mkdir() {
+  mkdir -p "$TEST_TMP/shim"
+  cat > "$TEST_TMP/shim/mkdir" <<'SH'
+#!/bin/sh
+/bin/mkdir "$@" 2>/dev/null && exit 0
+for last; do :; done
+[ -d "$last" ]
+SH
+  chmod +x "$TEST_TMP/shim/mkdir"
+}
+
+# lock_lib <snippet> — evaluate <snippet> with errors.sh + atomic.sh sourced.
+lock_lib() {
+  bash -c "cd '$TEST_TMP' && source '$PROJECT_ROOT/scripts/scrum/lib/errors.sh' && source '$PROJECT_ROOT/scripts/scrum/lib/atomic.sh' && $1"
+}
+
+@test "_try_lock admits one holder, records owner.pid, and _release_lock frees it" {
+  run lock_lib '_try_lock .scrum/a.lock.d && [ "$(cat .scrum/a.lock.d/owner.pid)" = "$$" ] && ! _try_lock .scrum/a.lock.d && _release_lock .scrum/a.lock.d && [ ! -e .scrum/a.lock.d ] && _try_lock .scrum/a.lock.d && echo OK'
+  [ "$status" -eq 0 ]
+  [ "$output" = "OK" ]
+}
+
+@test "a held lock is not handed out when mkdir falsely reports success" {
+  _use_lying_mkdir
+  run lock_lib '_try_lock .scrum/b.lock.d'
+  [ "$status" -eq 0 ]
+  # Sanity: the shim really does lie about the held directory.
+  run "$TEST_TMP/shim/mkdir" .scrum/b.lock.d
+  [ "$status" -eq 0 ]
+  PATH="$TEST_TMP/shim:$PATH" SCRUM_LOCK_TIMEOUT=0.2 run lock_lib '_acquire_lock .scrum/b.lock.d'
+  [ "$status" -eq 66 ]
+  [[ "$output" == *"E_LOCK_TIMEOUT"* ]]
+}
+
+@test "a legacy lock dir without owner.pid still counts as held" {
+  mkdir -p .scrum/c.lock.d
+  SCRUM_LOCK_TIMEOUT=0.2 run lock_lib '_acquire_lock .scrum/c.lock.d'
+  [ "$status" -eq 66 ]
+}
+
+@test "atomic_write loses no update when mkdir falsely reports success" {
+  _use_lying_mkdir
+  local target=".scrum/backlog.json"
+  for i in 1 2 3 4 5 6 7 8; do
+    PATH="$TEST_TMP/shim:$PATH" lock_lib "atomic_write $target \".items += [{\\\"id\\\":\\\"pbi-00${i}\\\",\\\"title\\\":\\\"x\\\",\\\"status\\\":\\\"draft\\\"}]\" docs/contracts/scrum-state/backlog.schema.json" &
+  done
+  wait
+  run jq '.items | length' "$TEST_TMP/$target"
+  [ "$output" = "8" ]
+  [ ! -e "$TEST_TMP/.scrum/locks/backlog.json.lock.d" ]
+}
