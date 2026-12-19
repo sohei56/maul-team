@@ -258,3 +258,39 @@ acquire_probe() {
   set -- .scrum/t.json.tmp.*
   [ "$#" -eq 0 ]
 }
+
+# ---------------------------------------------------------------------------
+# V10-V11: mkdir nominates, owner.pid decides (mirror of atomic.sh::_try_lock)
+# ---------------------------------------------------------------------------
+# uutils coreutils < 0.11 (default mkdir on Ubuntu 25.10 / 26.04) exits 0 for
+# the loser of a `mkdir <dir>` race; this shim makes that deterministic by
+# reporting success whenever the directory already exists.
+
+use_lying_mkdir() {
+  cat > "$STUB_DIR/mkdir" <<'STUB'
+#!/bin/sh
+/bin/mkdir "$@" 2>/dev/null && exit 0
+for last; do :; done
+[ -d "$last" ]
+STUB
+  chmod +x "$STUB_DIR/mkdir"
+}
+
+@test "V10 a fresh held lock is not handed out when mkdir falsely reports success" {
+  use_stat_stub gnu
+  export STUB_MTIME="$NOW"
+  run run_lib '_json_try_lock ".scrum/i.lock.d" && echo HELD'
+  [ "$output" = "HELD" ]
+  [ -f .scrum/i.lock.d/owner.pid ]
+  use_lying_mkdir
+  run acquire_probe ".scrum/i.lock.d"
+  [ "$status" -eq 0 ]
+  [ "$output" = "TIMEOUT" ]
+}
+
+@test "V11 json_update_atomic releases the lock dir and its owner.pid" {
+  echo '{"n":1}' > .scrum/u.json
+  run run_lib 'if json_update_atomic ".scrum/u.json" ".n = 2"; then echo OK; else echo FAIL; fi'
+  [ "$output" = "OK" ]
+  [ ! -e .scrum/u.json.lock.d ]
+}

@@ -349,12 +349,26 @@ _json_lock_is_stale() {
   [ "$((now - mtime))" -ge "$JSON_LOCK_STALE_SEC" ]
 }
 
+# MIRROR of scripts/scrum/lib/atomic.sh::_try_lock / _release_lock (canonical;
+# the rationale lives there): mkdir only nominates candidates, the noclobber
+# create of owner.pid picks the single winner, because mkdir from uutils
+# coreutils < 0.11 (Ubuntu 25.10 / 26.04) can report success to a race loser.
+_json_try_lock() {
+  mkdir "$1" 2>/dev/null || return 1
+  ( set -o noclobber; printf '%s\n' "$$" > "$1/owner.pid" ) 2>/dev/null
+}
+
+_json_release_lock() {
+  rm -f "$1/owner.pid" 2>/dev/null || true
+  rmdir "$1" 2>/dev/null || true
+}
+
 _json_acquire_lock() {
   local lock_dir="$1" max_iters i=0
   max_iters="$(awk -v t="$JSON_LOCK_TIMEOUT_SEC" -v p="$JSON_LOCK_POLL_SEC" 'BEGIN{print int(t/p)+1}')"
-  while ! mkdir "$lock_dir" 2>/dev/null; do
+  while ! _json_try_lock "$lock_dir"; do
     if _json_lock_is_stale "$lock_dir"; then
-      rmdir "$lock_dir" 2>/dev/null || true
+      _json_release_lock "$lock_dir"
       continue
     fi
     i=$((i + 1))
@@ -379,7 +393,7 @@ json_update_atomic() {
     rm -f "$tmp"
     rc=1
   fi
-  rmdir "$lock_dir" 2>/dev/null || true
+  _json_release_lock "$lock_dir"
   return "$rc"
 }
 
